@@ -214,8 +214,10 @@ impl RawProfile {
         started_monotonic_ns: u64,
     ) {
         let words: Vec<u64> = body
-            .chunks_exact(8)
-            .map(|word| u64::from_ne_bytes(word.try_into().expect("8 bytes")))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|word| u64::from_ne_bytes(*word))
             .collect();
         match (kind, words.as_slice()) {
             (RECORD_LOST, [_event_id, lost, ..]) => self.lost_samples += lost,

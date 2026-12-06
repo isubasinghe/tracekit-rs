@@ -1,9 +1,21 @@
 mod analysis;
+mod latency_buckets;
+use latency_buckets::{HISTOGRAM_BUCKETS, HISTOGRAM_SUB_BUCKETS_PER_DOUBLING, histogram_bucket};
 mod blockdev;
+#[cfg(feature = "ebpf")]
+mod ebpf;
+#[cfg(feature = "ebpf")]
+pub use ebpf::EventLatency;
 #[cfg(feature = "html")]
 mod html;
 mod perf;
+mod probes;
 mod process;
+pub use probes::{
+    AggregationKind, ProbeAggregate, ProbeAggregation, ProbeBucket, ProbeClause, ProbeRow, ProbeSet,
+};
+#[cfg(feature = "test-macro")]
+pub use tracekit_macros::probes;
 #[cfg(feature = "sampling")]
 mod sampling;
 mod timeline;
@@ -19,11 +31,17 @@ pub use analysis::{Change, HotFunction, Limit, PhaseDevice, PhaseSummary, VERDIC
 pub use blockdev::DeviceMetrics;
 pub use perf::{Count, CounterScope, CpuCounters};
 pub use process::{Memory, ProcessIo, ProcessMetrics, ThreadMetrics};
+#[cfg(feature = "test-macro")]
+mod test_profile;
 #[cfg(feature = "sampling")]
 pub use sampling::{
     ChunkCost, FunctionCost, LineCost, Profile, SampleTrigger, SampledStack, SliceCost,
 };
+#[cfg(feature = "test-macro")]
+pub use test_profile::TestProfile;
 pub use timeline::{Timeline, TimelineSample};
+#[cfg(feature = "test-macro")]
+pub use tracekit_macros::profile;
 pub use tracepoints::{EventCount, EventCounts, EventScope};
 
 #[cfg_attr(feature = "json", derive(serde::Serialize, serde::Deserialize))]
@@ -109,6 +127,9 @@ pub enum Output {
     Timeline(Timeline),
     Syscalls(EventCounts),
     KernelEvents(EventCounts),
+    #[cfg(feature = "ebpf")]
+    Latency(EventLatency),
+    Probes(Vec<ProbeAggregate>),
     Custom(Vec<Metric>),
 }
 
@@ -124,22 +145,10 @@ pub trait Collector: Send {
 #[derive(Clone)]
 pub struct Counter(Arc<AtomicU64>);
 
-const HISTOGRAM_SUB_BUCKETS_PER_DOUBLING: u64 = 8;
-const HISTOGRAM_BUCKETS: usize = 496;
-
 #[derive(Clone)]
 pub struct Histogram(Arc<[AtomicU64; HISTOGRAM_BUCKETS]>);
 
-fn histogram_bucket(nanos: u64) -> usize {
-    if nanos < HISTOGRAM_SUB_BUCKETS_PER_DOUBLING {
-        return nanos as usize;
-    }
-    let exponent = 63 - nanos.leading_zeros() as u64;
-    let sub_bucket = (nanos >> (exponent - 3)) & (HISTOGRAM_SUB_BUCKETS_PER_DOUBLING - 1);
-    ((exponent - 2) * HISTOGRAM_SUB_BUCKETS_PER_DOUBLING + sub_bucket) as usize
-}
-
-fn histogram_bucket_upper_bound_nanos(bucket: usize) -> u64 {
+pub(crate) fn histogram_bucket_upper_bound_nanos(bucket: usize) -> u64 {
     let next = bucket as u64 + 1;
     if next < HISTOGRAM_SUB_BUCKETS_PER_DOUBLING {
         return next;
@@ -157,16 +166,18 @@ impl Histogram {
     }
 
     fn distribution(&self) -> Distribution {
-        let buckets: Vec<DistributionBucket> = self
-            .0
-            .iter()
+        Distribution::from_bucket_counts(self.0.iter().map(|count| count.load(Ordering::Relaxed)))
+    }
+}
+
+impl Distribution {
+    pub(crate) fn from_bucket_counts(counts: impl Iterator<Item = u64>) -> Self {
+        let buckets: Vec<DistributionBucket> = counts
             .enumerate()
-            .filter_map(|(bucket, count)| {
-                let count = count.load(Ordering::Relaxed);
-                (count > 0).then(|| DistributionBucket {
-                    at_most: Duration::from_nanos(histogram_bucket_upper_bound_nanos(bucket)),
-                    count,
-                })
+            .filter(|(_, count)| *count > 0)
+            .map(|(bucket, count)| DistributionBucket {
+                at_most: Duration::from_nanos(histogram_bucket_upper_bound_nanos(bucket)),
+                count,
             })
             .collect();
         let count: u64 = buckets.iter().map(|bucket| bucket.count).sum();
@@ -296,6 +307,36 @@ impl Report {
         })
     }
 
+    #[cfg(feature = "ebpf")]
+    pub fn latencies(&self) -> impl Iterator<Item = &EventLatency> {
+        self.outputs().filter_map(|o| match o {
+            Output::Latency(latency) => Some(latency),
+            _ => None,
+        })
+    }
+
+    pub fn all_distributions(&self) -> Vec<(&str, &Distribution)> {
+        let recorded_by_the_program = self
+            .distributions
+            .iter()
+            .map(|(name, distribution)| (name.as_str(), distribution));
+        #[cfg(feature = "ebpf")]
+        let recorded_by_the_program = recorded_by_the_program.chain(
+            self.latencies()
+                .map(|latency| (latency.name.as_str(), &latency.distribution)),
+        );
+        recorded_by_the_program.collect()
+    }
+
+    pub fn probe_results(&self) -> impl Iterator<Item = &ProbeAggregate> {
+        self.outputs()
+            .filter_map(|o| match o {
+                Output::Probes(aggregates) => Some(aggregates),
+                _ => None,
+            })
+            .flatten()
+    }
+
     pub fn kernel_events(&self) -> Option<&EventCounts> {
         self.outputs().find_map(|o| match o {
             Output::KernelEvents(counts) => Some(counts),
@@ -331,8 +372,41 @@ const CUSTOM_FIRST: u8 = 0;
 const DEVICE: u8 = 1;
 const PROCESS: u8 = 2;
 const THREAD: u8 = 3;
+#[cfg(feature = "sampling")]
 const STACK_SAMPLER: u8 = 4;
 const CPU_COUNTERS_LAST: u8 = 5;
+
+#[cfg(not(feature = "ebpf"))]
+struct NeedsEbpfFeature {
+    name: String,
+    scope: Scope,
+}
+
+#[cfg(not(feature = "ebpf"))]
+impl Collector for NeedsEbpfFeature {
+    fn info(&self) -> CollectorInfo {
+        CollectorInfo {
+            name: format!("latency: {}", self.name),
+            scope: self.scope.clone(),
+            kind: Kind::Tracing,
+            overhead: "none; not measured".into(),
+        }
+    }
+
+    fn prepare(&mut self) -> Result<(), CollectError> {
+        Err(CollectError::Unsupported(
+            "tracekit was built without its `ebpf` feature".into(),
+        ))
+    }
+
+    fn start(&mut self) -> Result<(), CollectError> {
+        self.prepare()
+    }
+
+    fn stop(&mut self) -> Result<Output, CollectError> {
+        self.prepare().map(|()| Output::Custom(Vec::new()))
+    }
+}
 
 #[derive(Default)]
 pub struct SessionBuilder {
@@ -406,6 +480,72 @@ impl SessionBuilder {
             load_bias,
         });
         self
+    }
+
+    pub fn event_latency(
+        self,
+        name: &str,
+        scope: EventScope,
+        start_event: &str,
+        end_event: &str,
+        key_fields: &[&str],
+    ) -> Self {
+        #[cfg(feature = "ebpf")]
+        let collector = ebpf::IntervalCollector::between_events(
+            name,
+            scope,
+            start_event,
+            end_event,
+            key_fields,
+        );
+        #[cfg(not(feature = "ebpf"))]
+        let collector = {
+            let _ = (start_event, end_event, key_fields);
+            NeedsEbpfFeature {
+                name: name.to_string(),
+                scope: match scope {
+                    EventScope::Process => Scope::Process,
+                    EventScope::System => Scope::System,
+                },
+            }
+        };
+        self.with(CUSTOM_FIRST, collector)
+    }
+
+    pub fn probes(self, set: ProbeSet) -> Self {
+        #[cfg(feature = "ebpf")]
+        let collector = probes::ProbeCollector::new(set);
+        #[cfg(not(feature = "ebpf"))]
+        let collector = {
+            let _ = set;
+            NeedsEbpfFeature {
+                name: "probes".to_string(),
+                scope: Scope::System,
+            }
+        };
+        self.with(CUSTOM_FIRST, collector)
+    }
+
+    pub fn drive_latency(self, device: &str) -> Self {
+        #[cfg(feature = "ebpf")]
+        let collector = ebpf::IntervalCollector::drive(device);
+        #[cfg(not(feature = "ebpf"))]
+        let collector = NeedsEbpfFeature {
+            name: format!("{device} request"),
+            scope: Scope::Device(device.to_string()),
+        };
+        self.with(CUSTOM_FIRST, collector)
+    }
+
+    pub fn io_uring_latency(self) -> Self {
+        #[cfg(feature = "ebpf")]
+        let collector = ebpf::IntervalCollector::io_uring();
+        #[cfg(not(feature = "ebpf"))]
+        let collector = NeedsEbpfFeature {
+            name: "io_uring request".to_string(),
+            scope: Scope::Process,
+        };
+        self.with(CUSTOM_FIRST, collector)
     }
 
     pub fn collector(self, collector: impl Collector + 'static) -> Self {

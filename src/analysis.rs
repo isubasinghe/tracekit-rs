@@ -485,7 +485,7 @@ impl Report {
                 ));
             }
         }
-        for (name, distribution) in &self.distributions {
+        for (name, distribution) in self.all_distributions() {
             if let Some(p99) = distribution.p99 {
                 metrics.push(metric(
                     &format!("{name} p99"),

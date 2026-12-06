@@ -179,7 +179,7 @@ impl Report {
                         a href="#verdict" { "Verdict" }
                         @if baseline.is_some() { a href="#baseline" { "Baseline" } }
                         a href="#timeline" { "Timeline" }
-                        @if !self.distributions.is_empty() { a href="#distributions" { "Latency" } }
+                        @if !self.all_distributions().is_empty() { a href="#distributions" { "Latency" } }
                         @if profile_sections.is_some() {
                             a href="#flame-graph" { "Flame graph" }
                             a href="#functions" { "Functions" }
@@ -205,6 +205,7 @@ impl Report {
                     }
                     (summary::distributions(self))
                     (summary::kernel_activity(self))
+                    (summary::probe_results(self))
                     @if let Some(sections) = profile_sections { (sections) }
                     h2 id="collectors" { "Raw measurements" }
                     p.note {

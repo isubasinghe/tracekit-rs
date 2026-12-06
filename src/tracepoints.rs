@@ -54,7 +54,7 @@ struct ResolvedEvent {
     id: u64,
 }
 
-fn readable_tracefs_events() -> Result<PathBuf, CollectError> {
+pub(crate) fn readable_tracefs_events() -> Result<PathBuf, CollectError> {
     TRACEFS_MOUNTS
         .iter()
         .map(|mount| Path::new(mount).join("events"))

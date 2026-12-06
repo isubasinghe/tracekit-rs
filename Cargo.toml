@@ -3,11 +3,16 @@ name = "tracekit"
 version = "0.1.0"
 edition = "2024"
 
+[workspace]
+members = ["macros", "build"]
+
 [features]
-default = ["sampling", "html"]
+default = ["sampling", "html", "test-macro"]
 sampling = ["dep:backtrace", "dep:addr2line"]
 json = ["dep:serde", "dep:serde_json"]
 html = ["dep:maud"]
+ebpf = ["dep:aya", "dep:aya-obj", "dep:tracekit-build", "test-macro"]
+test-macro = ["dep:tracekit-macros", "sampling", "html"]
 
 [dependencies]
 libc = "0.2"
@@ -16,6 +21,12 @@ serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
 maud = { version = "0.27.0", optional = true }
 addr2line = { version = "0.27.1", optional = true }
+tracekit-macros = { path = "macros", optional = true }
+aya = { version = "0.14", optional = true }
+aya-obj = { version = "0.3.0", optional = true }
+
+[build-dependencies]
+tracekit-build = { path = "build", optional = true }
 
 [profile.release]
 debug = "limited"

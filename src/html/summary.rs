@@ -169,14 +169,14 @@ pub(super) fn verdicts(report: &Report) -> Markup {
 
 pub(super) fn distributions(report: &Report) -> Markup {
     html! {
-        @if !report.distributions.is_empty() {
+        @if !report.all_distributions().is_empty() {
             h2 id="distributions" { "Latency distributions" }
             p.note {
                 "Durations the program recorded itself with " code { "session.histogram(...)" }
-                ". Each bar is the number of recordings at or below that duration and above the previous row's. "
+                ", and time between pairs of kernel events measured inside the kernel by eBPF latency collectors. Each bar is the number of recordings at or below that duration and above the previous row's. "
                 "Percentiles are bucket upper bounds, at most one eighth above the true value."
             }
-            @for (name, distribution) in &report.distributions {
+            @for (name, distribution) in report.all_distributions() {
                 @let fullest = distribution.buckets.iter().map(|bucket| bucket.count).max().unwrap_or(1);
                 h3 { (name) }
                 p {
@@ -258,6 +258,62 @@ pub(super) fn kernel_activity(report: &Report) -> Markup {
         } @else if let Some(reason) = denied(report, "kernel_events") {
             h2 id="kernel-events" { "Kernel events" }
             p.missing { "Not measured: " (reason) }
+        }
+    }
+}
+
+const MOST_PROBE_ROWS_SHOWN: usize = 40;
+
+pub(super) fn probe_results(report: &Report) -> Markup {
+    let aggregates: Vec<&crate::ProbeAggregate> = report.probe_results().collect();
+    html! {
+        @if !aggregates.is_empty() {
+            h2 id="probes" { "Kernel probes" }
+            p.note {
+                "Aggregations the program asked for with " code { "tracekit::probes!" }
+                ", computed inside the kernel each time the event fired, on every CPU and for every process unless the probe filters."
+            }
+            @for aggregate in aggregates {
+                h3 { "@" (aggregate.name) " " small { "on " (aggregate.event) } }
+                @match aggregate.kind {
+                    crate::AggregationKind::Histogram => {
+                        @let fullest = aggregate.buckets.iter().map(|bucket| bucket.count).max().unwrap_or(1);
+                        p { "Distribution of " code { (aggregate.value_field.as_deref().unwrap_or("")) } " \u{b7} " (aggregate.buckets.iter().map(|bucket| bucket.count).sum::<u64>()) " events" }
+                        table.dist {
+                            @for bucket in &aggregate.buckets {
+                                tr {
+                                    td.number { "\u{2264} " (bucket.at_most) }
+                                    td.number { (bucket.count) }
+                                    td { span.distbar style=(format!("width:{:.1}%", bucket.count as f64 / fullest as f64 * 100.0)) {} }
+                                }
+                            }
+                        }
+                    }
+                    kind => {
+                        @let largest = aggregate.rows.iter().map(|row| row.value).max().unwrap_or(1).max(1);
+                        table.dist {
+                            tr {
+                                @for field in &aggregate.key_fields { th { (field) } }
+                                th.number {
+                                    @if kind == crate::AggregationKind::Count { "events" }
+                                    @else { "sum of " (aggregate.value_field.as_deref().unwrap_or("")) }
+                                }
+                                th {}
+                            }
+                            @for row in aggregate.rows.iter().take(MOST_PROBE_ROWS_SHOWN) {
+                                tr {
+                                    @for part in &row.key { td { (part) } }
+                                    td.number { (row.value) }
+                                    td { span.distbar style=(format!("width:{:.1}%", row.value as f64 / largest as f64 * 100.0)) {} }
+                                }
+                            }
+                        }
+                        @if aggregate.rows.len() > MOST_PROBE_ROWS_SHOWN {
+                            p.note { (aggregate.rows.len() - MOST_PROBE_ROWS_SHOWN) " smaller rows not shown." }
+                        }
+                    }
+                }
+            }
         }
     }
 }

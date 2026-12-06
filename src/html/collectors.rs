@@ -167,6 +167,34 @@ fn output_rows(output: &Output) -> Rows {
                 },
             ),
         ],
+        #[cfg(feature = "ebpf")]
+        Output::Latency(latency) => vec![
+            row("starts at", &latency.start_event),
+            row("ends at", &latency.end_event),
+            row("matched by", latency.key_fields.join(", ")),
+            row("intervals measured", latency.distribution.count),
+            markup_row(
+                "half at or below",
+                or_missing(latency.distribution.p50, duration),
+            ),
+            markup_row(
+                "99% at or below",
+                or_missing(latency.distribution.p99, duration),
+            ),
+            row(
+                "starts the kernel table could not hold",
+                latency.intervals_not_tracked,
+            ),
+        ],
+        Output::Probes(aggregates) => aggregates
+            .iter()
+            .map(|a| {
+                row(
+                    &format!("@{} on {}", a.name, a.event),
+                    format!("{} rows", a.rows.len() + a.buckets.len()),
+                )
+            })
+            .collect(),
         Output::Custom(metrics) => metrics
             .iter()
             .map(|m| row(&m.name, format!("{} {}", m.value, m.unit)))

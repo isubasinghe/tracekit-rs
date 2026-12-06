@@ -20,6 +20,8 @@ let report = session.finish()?;
 assert!(report.cpu().unwrap().instructions_per_cycle().unwrap() > 1.0);
 ```
 
+`nix develop` gives a shell with everything needed to build and test every feature: a stable Rust toolchain, the pinned nightly with `rust-src` used to compile probes (exported as `TRACEKIT_PROBE_CARGO`), `bpf-linker`, and `setcap`/`getcap`. Nothing in the default build needs it; it matters for `--features ebpf`.
+
 `cargo run --release --example cpu` writes `tracekit-report.html`; `cargo run --release --example io -- nvme0n1` prints a full report.
 `Report::to_html()` returns one self-contained page (default `html` feature, rendered with `maud`). The `json` feature adds `Report::to_json()` and `Report::from_json()`. With `--no-default-features` the library depends only on `libc`.
 
@@ -104,6 +106,106 @@ Both count kernel tracepoints through `perf_event_open`; nothing is traced to a 
 - Device latency comes from millisecond counters, so intervals much shorter than about 50 ms are noisy.
 - Cost: a thread inside the process waking every interval to read a handful of procfs/sysfs files plus one per live thread.
 - cgroup CPU quota throttling is not measured.
+
+### Profiling a test with one attribute
+
+```rust
+#[test]
+#[tracekit::profile]
+fn compaction_is_fast() {
+    run_compaction();
+}
+```
+
+`#[tracekit::profile]` (default `test-macro` feature) starts a session on the first line of the function and finishes it when the function returns or panics, then writes an HTML report. It works on any function with a body, not only tests.
+
+- With no arguments the session has process metrics, thread metrics, process-scope hardware counters, a 50 ms timeline and 997 Hz stack sampling.
+- With arguments, the session has exactly what you list. Each argument is a `SessionBuilder` method, written without the dot; a method that takes nothing needs no parentheses. Any builder method works, including `collector(...)` and `guest_symbols(...)`:
+
+  ```rust
+  #[test]
+  #[tracekit::profile(
+      process_metrics,
+      device("nvme0n1"),
+      timeline(Duration::from_millis(50)),
+      sample_stacks(997),
+      syscall_counts,
+      kernel_events(tracekit::EventScope::Process, &["block:*"]),
+  )]
+  fn compaction_is_fast() { run_compaction(); }
+  ```
+- `report = <path>` among the arguments names the HTML file, alone or alongside builder methods: `#[tracekit::profile(report = "compaction.html")]`. A relative path is relative to the working directory, which under `cargo test` is the package root. Missing parent directories are created.
+- Without it, the report goes to `target/<profile>/tracekit/<module path>.<function>.html` (next to the test binary's `deps` directory), or into `$TRACEKIT_REPORT_DIR` when that is set. `TestProfile::report_path(name)` returns the path. The path is also printed to stderr, which `cargo test` only shows with `--nocapture` or on failure.
+- Scope is the process. `cargo test` runs tests of one binary on parallel threads, so a report also contains whatever other tests ran at the same time. Run the profiled test alone (`cargo test compaction_is_fast`) or with `--test-threads=1` for a clean report.
+- If the session cannot start, the function runs unprofiled and says so on stderr; it never fails the test.
+- Not supported: `async fn` under `#[tokio::test]` and similar.
+
+### Latency between kernel events (eBPF)
+
+Off by default; build with `--features ebpf`. These collectors load two small eBPF programs that time the gap between a start event and an end event inside the kernel and keep a histogram there, so nothing is copied to user space per event.
+
+- `.drive_latency("nvme0n1")`: time from a request being issued to that drive until the drive completes it (`block:block_rq_issue` to `block:block_rq_complete`, matched on device and sector). Scope is the device: requests from every process count.
+- `.io_uring_latency()`: time from this process submitting an io_uring request until it completes (`io_uring:io_uring_submit_req` to `io_uring:io_uring_complete`, matched on the request). Scope is the process.
+- `.event_latency(name, scope, start_event, end_event, &[key fields])`: the general form, for any two tracepoints that share one or two 4- or 8-byte fields identifying the thing being timed. `EventScope::Process` only starts intervals on this process's threads; the end may fire anywhere.
+
+Read the two together: if io_uring request latency is close to drive latency the drive is the limit; if it is much larger, time is going in the kernel above the block layer or in queueing.
+
+- Results are `report.latencies()` (`EventLatency`: the two events, the key, a `Distribution`, and `intervals_not_tracked`), and they appear in the report's latency section next to the program's own histograms.
+- Only intervals that both start and end inside the measured window are counted. A start whose end never comes is forgotten once 65,536 newer ones are in flight.
+- Permissions: `CAP_BPF` and `CAP_PERFMON` to load the programs, plus read access to tracefs (`CAP_DAC_READ_SEARCH`): `sudo setcap cap_bpf,cap_perfmon,cap_dac_read_search+ep <binary>`. Without them the collector reports `PermissionDenied`; if the kernel rejects the programs it reports `Unsupported` with the verifier's message. Either way the rest of the session runs.
+- Without the `ebpf` feature the three methods still exist and report `Unsupported`, so the same attribute list compiles either way.
+- The compiled programs are checked in as `src/ebpf_probes.o`, so building tracekit needs no BPF toolchain. Their source is `ebpf-probes/`; after changing it, rebuild with a nightly compiler and `bpf-linker` on the path: `cd ebpf-probes && cargo +nightly build --release && cp target/bpfel-unknown-none/release/tracekit-probes ../src/ebpf_probes.o`. The programs carry a `Dual MIT/GPL` license tag, which the kernel requires for the helper that reads event fields.
+- Not yet run against a live kernel: this was written without `CAP_BPF`, so the kernel's verifier has not seen these programs. Field-layout parsing, the object's contents and the permission path are tested.
+
+### Writing your own kernel probes
+
+With the `ebpf` feature, `tracekit::probes!` is a small probe language in the style of DTrace and bpftrace. Each clause names a tracepoint, an optional filter, and what to aggregate; the aggregation runs inside the kernel.
+
+```rust
+#[tracekit::profile(
+    probes(tracekit::probes! {
+        tracepoint block:block_rq_issue / bytes >= 4096 / {
+            @request_bytes = hist(bytes);
+            @requests_by_operation[rwbs] = count();
+            @bytes_by_operation[rwbs] = sum(bytes);
+        }
+        tracepoint syscalls:sys_enter_io_uring_enter / own_process / {
+            @enters_by_requests_submitted[to_submit] = count();
+        }
+    }),
+)]
+fn workload() { /* … */ }
+```
+
+- A clause is `tracepoint group:name`, then optionally `/ condition && condition /`, then `{ statements }`.
+- A condition is `field <comparison> whole-number` (`== != < > <= >=`) or `own_process`, which keeps only events fired on this process's threads. Without `own_process` a probe sees every process on the machine.
+- A statement is `@name = count();`, `@name = sum(field);` or `@name = hist(field);`. `count` and `sum` may be keyed by one or two fields: `@name[field, field] = …`. `hist` cannot be keyed yet.
+- Fields are the tracepoint's own, as listed in `/sys/kernel/tracing/events/<group>/<name>/format`. Fields of 1, 2, 4 or 8 bytes work; a `char[8]` field is shown as text. Longer strings and arrays are not supported.
+- Results are `report.probe_results()` (`ProbeAggregate`: rows of key and value, or histogram buckets) and a "Kernel probes" section in the HTML.
+- `.probes(tracekit::probes! { … })` is the same thing on the builder.
+
+How it is compiled: the macro turns each clause into an `aya-ebpf` program, and a build script compiles those for the kernel. A crate that writes probes needs
+
+```toml
+[build-dependencies]
+tracekit-build = "…"
+```
+
+```rust
+// build.rs
+fn main() {
+    tracekit_build::compile_probes();
+}
+```
+
+and, at build time, `bpf-linker` on the path plus a nightly toolchain with the `rust-src` component: either a rustup toolchain named by `TRACEKIT_PROBE_TOOLCHAIN` (default `nightly`), or the path of its `cargo` in `TRACEKIT_PROBE_CARGO`. This repo's `nix develop` shell provides both. If either is missing the build still succeeds with a warning, and the probes report `Unsupported` at run time. Run-time permissions are the same as for the latency collectors.
+
+Limits worth knowing:
+
+- The build script finds probe sets by scanning `src`, `tests`, `examples` and `benches` for the macro's text. A block comment or a brace inside a string within a probe set confuses it.
+- An event field that does not exist on the running kernel is reported at `start()` as `Unsupported`, not at compile time, because layouts are read from the running kernel.
+- Each `count`/`sum` holds at most 10,240 distinct keys; events for further keys are dropped without being counted.
+- The generated programs carry a `Dual MIT/GPL` license tag, which the kernel requires.
 
 ### Per-function CPU profile
 
